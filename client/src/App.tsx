@@ -1,17 +1,25 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Activity,
   Link2,
   Server,
   Clock,
-  Type,
-  AlignLeft,
-  Heading1,
-  Image,
-  BookOpen,
   Cpu,
-  ShieldAlert
+  ShieldAlert,
+  ListTodo,
+  TrendingUp,
+  FileCode,
+  Copy,
+  Download,
+  History,
+  Trash2
 } from 'lucide-react';
+
+interface ChecklistItem {
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
 
 interface AuditResult {
   url: string;
@@ -22,22 +30,58 @@ interface AuditResult {
   h1Count: number;
   imagesMissingAlt: number;
   wordCount: number;
+  seoScore: number;
+  seoChecklist: ChecklistItem[];
+  htmlSizeKb: number;
+  imageCount: number;
+  linkCount: number;
+  internalLinkCount: number;
+  externalLinkCount: number;
+  aiSummary: string | null;
   timestamp: string;
 }
 
 export default function App() {
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [progressMessage, setProgressMessage] = useState('Establishing link...');
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AuditResult | null>(null);
+  const [history, setHistory] = useState<AuditResult[]>([]);
 
-  const handleAudit = async (e: React.FormEvent) => {
+  // Load history from LocalStorage
+  useEffect(() => {
+    const saved = localStorage.getItem('pagepulse_history');
+    if (saved) {
+      try {
+        setHistory(JSON.parse(saved));
+      } catch (_) {}
+    }
+  }, []);
+
+  const addToHistory = (report: AuditResult) => {
+    setHistory((prev) => {
+      // Avoid duplicate URLs in recent logs, keep last 5
+      const filtered = prev.filter((item) => item.url !== report.url);
+      const updated = [report, ...filtered].slice(0, 5);
+      localStorage.setItem('pagepulse_history', JSON.stringify(updated));
+      return updated;
+    });
+  };
+
+  const clearHistory = () => {
+    localStorage.removeItem('pagepulse_history');
+    setHistory([]);
+  };
+
+  const handleAudit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim()) return;
 
     setLoading(true);
     setError(null);
     setResult(null);
+    setProgressMessage('Initializing link parameters...');
 
     let targetUrl = url.trim();
     if (!/^https?:\/\//i.test(targetUrl)) {
@@ -45,30 +89,56 @@ export default function App() {
       setUrl(targetUrl);
     }
 
-    try {
-      const response = await fetch('/api/audit', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ url: targetUrl }),
-      });
+    // Open EventSource SSE stream
+    const eventSource = new EventSource(`/api/audit/stream?url=${encodeURIComponent(targetUrl)}`);
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || `Server returned status ${response.status}`);
+    eventSource.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.status === 'fetching' || payload.status === 'parsing' || payload.status === 'ai') {
+          setProgressMessage(payload.message);
+        } else if (payload.status === 'complete') {
+          setResult(payload.data);
+          addToHistory(payload.data);
+          setLoading(false);
+          eventSource.close();
+        } else if (payload.status === 'error') {
+          setError(payload.message);
+          setLoading(false);
+          eventSource.close();
+        }
+      } catch (err) {
+        setError('Error deconstructing telemetry server event stream.');
+        setLoading(false);
+        eventSource.close();
       }
+    };
 
-      setResult(data);
-    } catch (err: any) {
-      setError(err.message || 'Failed to connect to the diagnostic server.');
-    } finally {
+    eventSource.onerror = () => {
+      setError('Telemetry stream connection was interrupted. Check your network or API status.');
       setLoading(false);
-    }
+      eventSource.close();
+    };
   };
 
-  // Diagnostic Evaluators
+  const copyToClipboard = () => {
+    if (!result) return;
+    navigator.clipboard.writeText(JSON.stringify(result, null, 2));
+    alert('JSON data copied to clipboard.');
+  };
+
+  const downloadReport = () => {
+    if (!result) return;
+    const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = `pagepulse_audit_${new URL(result.url).hostname}.json`;
+    link.click();
+    URL.revokeObjectURL(blobUrl);
+  };
+
+  // Evaluation Helpers
   const getHttpStatusEvaluation = (status: number) => {
     if (status >= 200 && status < 300) {
       return { isFailing: false, desc: 'OK: Standard successful response.', diagnosis: 'STABLE_SIGNAL' };
@@ -81,64 +151,18 @@ export default function App() {
 
   const getResponseTimeEvaluation = (time: number) => {
     if (time < 300) {
-      return { isFailing: false, desc: 'LATENCY_NOMINAL: Outstanding round-trip timing.', level: 'success' };
+      return { isFailing: false, desc: 'LATENCY_NOMINAL' };
     }
     if (time < 800) {
-      return { isFailing: false, desc: 'LATENCY_MODERATE: Delays detected. Optimize assets.', level: 'warning' };
+      return { isFailing: false, desc: 'LATENCY_MODERATE' };
     }
-    return { isFailing: true, desc: 'LATENCY_CRITICAL: High lag. Harmful to conversion metrics.', level: 'danger' };
+    return { isFailing: true, desc: 'LATENCY_CRITICAL' };
   };
 
-  const getTitleEvaluation = (title: string | null) => {
-    if (!title) {
-      return { isFailing: true, desc: 'META_MISSING: No title element exists. Severe indexing warning.' };
-    }
-    const len = title.length;
-    if (len < 30) {
-      return { isFailing: true, desc: `META_SHORT: ${len} chars. Content tags should be 30-60 chars for indexers.` };
-    }
-    if (len > 60) {
-      return { isFailing: true, desc: `META_LONG: ${len} chars. Text might get cropped on search layouts.` };
-    }
-    return { isFailing: false, desc: `META_OPTIMAL: ${len} chars. Perfect structural length.` };
-  };
-
-  const getDescriptionEvaluation = (desc: string | null) => {
-    if (!desc) {
-      return { isFailing: true, desc: 'META_MISSING: No description tag. Search snippets will be scraped arbitrarily.' };
-    }
-    const len = desc.length;
-    if (len < 120) {
-      return { isFailing: true, desc: `META_SHORT: ${len} chars. Content summaries should be 120-160 chars.` };
-    }
-    if (len > 160) {
-      return { isFailing: true, desc: `META_LONG: ${len} chars. Description text exceeds truncation boundary.` };
-    }
-    return { isFailing: false, desc: `META_OPTIMAL: ${len} chars. Perfect descriptive volume.` };
-  };
-
-  const getH1Evaluation = (count: number) => {
-    if (count === 1) {
-      return { isFailing: false, desc: 'STRUCT_OK: Exactly one primary heading defines the document scope.' };
-    }
-    if (count === 0) {
-      return { isFailing: true, desc: 'STRUCT_MISSING: <h1> tag missing. Unstructured page scope.' };
-    }
-    return { isFailing: true, desc: `STRUCT_EXCESS: ${count} tags. Standard formatting recommends exactly one <h1>.` };
-  };
-
-  const getAltEvaluation = (missing: number) => {
-    if (missing === 0) {
-      return { isFailing: false, desc: 'ACCESS_NOMINAL: All images have alternative text attributes.' };
-    }
-    return { isFailing: true, desc: `ACCESS_WARNING: ${missing} image(s) lack alternative descriptions.` };
-  };
-
-  const getWordCountEvaluation = (count: number) => {
-    if (count < 250) {
-      return { isFailing: true, desc: `TEXT_THIN: ${count} words. Low indexing presence detected.` };
-    }
-    return { isFailing: false, desc: `TEXT_RICH: ${count} words. Robust content mass.` };
+  const getChecklistIcon = (status: 'pass' | 'warn' | 'fail') => {
+    if (status === 'pass') return <span style={{ color: 'var(--health-cyan)', fontWeight: 'bold' }}>✔</span>;
+    if (status === 'warn') return <span style={{ color: 'var(--text-secondary)', fontWeight: 'bold' }}>⚠</span>;
+    return <span style={{ color: 'var(--warning-rose)', fontWeight: 'bold' }}>✘</span>;
   };
 
   return (
@@ -149,23 +173,24 @@ export default function App() {
             <div className="system-logo">
               <Cpu size={30} strokeWidth={1.5} />
             </div>
-            <h1 className="system-title">Page Pulse</h1>
+            <h1 className="system-title">PagePulse AI</h1>
           </div>
-          <p className="system-subtitle">Clinical Web Vitals & Diagnostic Scanner</p>
+          <p className="system-subtitle">AI-Powered Website Health & SEO Auditor</p>
         </div>
         <div className="system-id-box">
           SYS.LOC: LOCAL_PORT_3001<br />
           SYS.STATUS: TELEMETRY_ACTIVE<br />
-          REF: DI_HEROES_TASK
+          REF: DI_HEROES_TASK_A
         </div>
       </header>
 
       <main style={{ flex: 1 }}>
-        {/* Console Audit Bay Panel */}
+        
+        {/* Input Console */}
         <section className="console-panel">
           <div className="console-bay-header">
             <span>[ SYSTEM_AUDIT_BAY_01 ]</span>
-            <span>ENTER URL SAMPLE FOR BONE_SCAN</span>
+            <span>ENTER URL FOR AI BONE_SCAN</span>
           </div>
           <form className="console-bay-form" onSubmit={handleAudit}>
             <div className="console-input-wrapper">
@@ -185,21 +210,21 @@ export default function App() {
           </form>
         </section>
 
-        {/* Loading Scanner Beam Moment */}
+        {/* Loading Sweep State */}
         {loading && (
-          <div className="scanning-container animate-slide-in">
+          <div className="scanning-container animate-slide-in" style={{ marginBottom: '2rem' }}>
             <div className="scanning-sweep-beam"></div>
             <Activity className="system-logo" size={38} style={{ color: 'var(--health-cyan)' }} />
             <div>
-              <div className="scanning-label">Scanning Site Anatomy...</div>
+              <div className="scanning-label">{progressMessage}</div>
               <div className="scanning-subtext" style={{ textAlign: 'center', marginTop: '0.25rem' }}>
-                Fetching raw stream | Confirming content type | Stripping style nodes
+                Aborting active nodes | Parsing DOM structure | Consulting LLM providers
               </div>
             </div>
           </div>
         )}
 
-        {/* Error panel */}
+        {/* Error logger */}
         {error && (
           <div className="telemetry-error-card">
             <ShieldAlert className="error-icon" size={24} style={{ color: 'var(--warning-rose)' }} />
@@ -207,35 +232,62 @@ export default function App() {
               <h3 className="error-title-bracket">[ DIAGNOSTIC_FAULT_DETECTED ]</h3>
               <p style={{ fontSize: '0.95rem', color: 'var(--text-primary)' }}>{error}</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-                Verify destination protocol (http/https), active connectivity, and HTML headers.
+                Verify destination protocol, DNS status, and local network configurations.
               </p>
             </div>
           </div>
         )}
 
-        {/* Audit Results Dashboard */}
+        {/* Results readout */}
         {result && !loading && (
-          <section className="animate-slide-in">
+          <section className="animate-slide-in" style={{ marginBottom: '2.5rem' }}>
             <div className="readout-top-row">
               <div>
                 <span className="readout-title">Anatomy Report: </span>
                 <span className="readout-url">{result.url}</span>
               </div>
-              <span className="readout-timestamp">
-                TIMESTAMP: {new Date(result.timestamp).toISOString()}
-              </span>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
+                <button onClick={copyToClipboard} className="telemetry-footer-link" style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.25rem', fontFamily: 'var(--font-display)', fontSize: '0.75rem' }}>
+                  <Copy size={13} /> COPY_JSON
+                </button>
+                <button onClick={downloadReport} className="telemetry-footer-link" style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.25rem', fontFamily: 'var(--font-display)', fontSize: '0.75rem' }}>
+                  <Download size={13} /> DOWNLOAD_REPORT
+                </button>
+              </div>
             </div>
 
             <div className="anatomy-board">
               
-              {/* Left Column: Vitals & Signals */}
+              {/* Column 1: Vitals & Performance */}
               <div className="anatomy-section">
-                <div className="anatomy-section-title">01. Web Vitals & Signal Strength</div>
+                <div className="anatomy-section-title">01. Web Vitals & Signals</div>
 
-                {/* HTTP Status Code */}
+                {/* Score panel */}
+                <div className={`telemetry-card ${result.seoScore >= 80 ? 'passing' : result.seoScore >= 50 ? '' : 'failing'}`} style={{ minHeight: '160px' }}>
+                  <div className="telemetry-card-header">
+                    <span className="telemetry-label">SEO Health Score</span>
+                    <TrendingUp size={18} className="telemetry-icon-box" />
+                  </div>
+                  <div className="telemetry-value-container" style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+                    <span className={`status-bracket ${result.seoScore < 50 ? 'failing' : ''}`}>[</span>
+                    <span className="telemetry-value" style={{ fontSize: '3rem', color: result.seoScore >= 80 ? 'var(--health-cyan)' : result.seoScore >= 50 ? 'var(--text-primary)' : 'var(--warning-rose)' }}>
+                      {result.seoScore}
+                    </span>
+                    <span className={`status-bracket ${result.seoScore < 50 ? 'failing' : ''}`}>]</span>
+                    <span className="telemetry-unit" style={{ fontSize: '1rem' }}>/ 100 max</span>
+                  </div>
+                  <div className="telemetry-card-footer">
+                    <span>STATUS: </span>
+                    <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600, color: result.seoScore >= 80 ? 'var(--health-cyan)' : 'var(--text-secondary)' }}>
+                      {result.seoScore >= 80 ? 'NOMINAL' : result.seoScore >= 50 ? 'WARNING_DEVIATION' : 'CRITICAL_FAULT'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Status code */}
                 <div className={`telemetry-card ${getHttpStatusEvaluation(result.httpStatus).isFailing ? 'failing' : 'passing'}`}>
                   <div className="telemetry-card-header">
-                    <span className="telemetry-label">Status Code</span>
+                    <span className="telemetry-label">HTTP Status Code</span>
                     <Server size={18} className="telemetry-icon-box" />
                   </div>
                   <div className="telemetry-value-container">
@@ -244,26 +296,21 @@ export default function App() {
                     <span className={`status-bracket ${getHttpStatusEvaluation(result.httpStatus).isFailing ? 'failing' : ''}`}>]</span>
                   </div>
                   <div className="telemetry-card-footer">
-                    <span style={{ color: getHttpStatusEvaluation(result.httpStatus).isFailing ? 'var(--warning-rose)' : 'var(--health-cyan)', fontFamily: 'var(--font-display)', fontSize: '0.8rem' }}>
-                      {getHttpStatusEvaluation(result.httpStatus).diagnosis}
-                    </span>
-                    <span>|</span>
                     <span>{getHttpStatusEvaluation(result.httpStatus).desc}</span>
                   </div>
                 </div>
 
-                {/* Response Time with Signature ECG wave */}
+                {/* Response speed */}
                 <div className={`telemetry-card ${getResponseTimeEvaluation(result.responseTimeMs).isFailing ? 'failing' : 'passing'}`}>
                   <div className="telemetry-card-header">
                     <span className="telemetry-label">Response Time</span>
                     <Clock size={18} className="telemetry-icon-box" />
                   </div>
-                  <div className="telemetry-value-container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+                  <div className="telemetry-value-container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div>
                       <span className="telemetry-value">{result.responseTimeMs}</span>
                       <span className="telemetry-unit">ms</span>
                     </div>
-                    {/* ECG wave animation changes speed based on response speed */}
                     <svg className="ecg-wave-svg" viewBox="0 0 100 30">
                       <path
                         className={`ecg-wave-path ${getResponseTimeEvaluation(result.responseTimeMs).isFailing ? 'slow' : ''}`}
@@ -272,85 +319,119 @@ export default function App() {
                     </svg>
                   </div>
                   <div className="telemetry-card-footer">
-                    <span>{getResponseTimeEvaluation(result.responseTimeMs).desc}</span>
+                    <span>LATENCY_RATING: </span>
+                    <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600 }}>
+                      {getResponseTimeEvaluation(result.responseTimeMs).desc}
+                    </span>
                   </div>
                 </div>
 
-                {/* Word Count */}
-                <div className={`telemetry-card ${getWordCountEvaluation(result.wordCount).isFailing ? 'failing' : 'passing'}`}>
+                {/* Performance stats progress indicators */}
+                <div className="telemetry-card span-column" style={{ minHeight: 'auto' }}>
                   <div className="telemetry-card-header">
-                    <span className="telemetry-label">Content Mass</span>
-                    <BookOpen size={18} className="telemetry-icon-box" />
+                    <span className="telemetry-label">Anatomical Stats Summary</span>
+                    <FileCode size={18} className="telemetry-icon-box" />
                   </div>
-                  <div className="telemetry-value-container">
-                    <span className="telemetry-value">{result.wordCount}</span>
-                    <span className="telemetry-unit">words</span>
-                  </div>
-                  <div className="telemetry-card-footer">
-                    <span>{getWordCountEvaluation(result.wordCount).desc}</span>
+                  
+                  <div style={{ marginTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+                    
+                    {/* HTML size */}
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', fontFamily: 'var(--font-display)', marginBottom: '0.25rem' }}>
+                        <span>HTML Size</span>
+                        <span>{result.htmlSizeKb} KB</span>
+                      </div>
+                      <div style={{ height: '4px', background: 'rgba(255,255,255,0.05)', borderRadius: '2px', overflow: 'hidden' }}>
+                        <div style={{ height: '100%', background: 'var(--health-cyan)', width: `${Math.min(100, result.htmlSizeKb / 5)}%` }}></div>
+                      </div>
+                    </div>
+
+                    {/* Image assets */}
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', fontFamily: 'var(--font-display)', marginBottom: '0.25rem' }}>
+                        <span>Image Count</span>
+                        <span>{result.imageCount} units</span>
+                      </div>
+                      <div style={{ height: '4px', background: 'rgba(255,255,255,0.05)', borderRadius: '2px', overflow: 'hidden' }}>
+                        <div style={{ height: '100%', background: 'var(--text-secondary)', width: `${Math.min(100, result.imageCount * 2)}%` }}></div>
+                      </div>
+                    </div>
+
+                    {/* Word counts */}
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', fontFamily: 'var(--font-display)', marginBottom: '0.25rem' }}>
+                        <span>Word Count</span>
+                        <span>{result.wordCount} words</span>
+                      </div>
+                      <div style={{ height: '4px', background: 'rgba(255,255,255,0.05)', borderRadius: '2px', overflow: 'hidden' }}>
+                        <div style={{ height: '100%', background: 'var(--health-cyan)', width: `${Math.min(100, result.wordCount / 10)}%` }}></div>
+                      </div>
+                    </div>
+
+                    {/* Internal vs external links */}
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', fontFamily: 'var(--font-display)', marginBottom: '0.25rem' }}>
+                        <span>Links (Internal / External)</span>
+                        <span>{result.internalLinkCount} / {result.externalLinkCount}</span>
+                      </div>
+                      <div style={{ height: '4px', background: 'rgba(255,255,255,0.05)', borderRadius: '2px', overflow: 'hidden', display: 'flex' }}>
+                        <div style={{ height: '100%', background: 'var(--health-cyan)', width: `${result.linkCount > 0 ? (result.internalLinkCount / result.linkCount) * 100 : 0}%` }}></div>
+                        <div style={{ height: '100%', background: 'var(--text-secondary)', width: `${result.linkCount > 0 ? (result.externalLinkCount / result.linkCount) * 100 : 0}%` }}></div>
+                      </div>
+                    </div>
+
                   </div>
                 </div>
+
               </div>
 
-              {/* Right Column: Anatomy Scan */}
+              {/* Column 2: SEO Checklist & AI Summary */}
               <div className="anatomy-section">
-                <div className="anatomy-section-title">02. Structure & Accessibility Bones</div>
+                <div className="anatomy-section-title">02. Anatomy Scan & Checklist</div>
 
-                {/* H1 Headings */}
-                <div className={`telemetry-card ${getH1Evaluation(result.h1Count).isFailing ? 'failing' : 'passing'}`}>
+                {/* AI Summary Card */}
+                <div className="telemetry-card span-column" style={{ borderLeft: result.aiSummary ? '3px solid var(--health-cyan)' : '3px dashed var(--text-secondary)' }}>
                   <div className="telemetry-card-header">
-                    <span className="telemetry-label">H1 Heading Count</span>
-                    <Heading1 size={18} className="telemetry-icon-box" />
+                    <span className="telemetry-label">AI Health Summary</span>
+                    <Cpu size={18} className="telemetry-icon-box" />
                   </div>
-                  <div className="telemetry-value-container">
-                    <span className="telemetry-value">{result.h1Count}</span>
-                    <span className="telemetry-unit">tags</span>
+                  <div className="text-readout-box" style={{ fontSize: '0.9rem', lineHeight: '1.5', minHeight: '3.5rem' }}>
+                    {result.aiSummary ? (
+                      result.aiSummary
+                    ) : (
+                      <span style={{ color: 'var(--text-secondary)', fontStyle: 'italic' }}>
+                        AI summary unavailable. Key provider credentials missing or response timed out.
+                      </span>
+                    )}
                   </div>
-                  <div className="telemetry-card-footer">
-                    <span>{getH1Evaluation(result.h1Count).desc}</span>
+                  <div className="telemetry-card-footer" style={{ fontSize: '0.75rem' }}>
+                    <span>ANALYST: LLM_BONE_CHECK</span>
                   </div>
                 </div>
 
-                {/* Images Missing Alt */}
-                <div className={`telemetry-card ${getAltEvaluation(result.imagesMissingAlt).isFailing ? 'failing' : 'passing'}`}>
-                  <div className="telemetry-card-header">
-                    <span className="telemetry-label">Alt Accessibility Gaps</span>
-                    <Image size={18} className="telemetry-icon-box" />
+                {/* SEO Checklist table */}
+                <div className="telemetry-card span-column" style={{ minHeight: 'auto' }}>
+                  <div className="telemetry-card-header" style={{ marginBottom: '0.75rem' }}>
+                    <span className="telemetry-label">Structural Checklist Checks</span>
+                    <ListTodo size={18} className="telemetry-icon-box" />
                   </div>
-                  <div className="telemetry-value-container">
-                    <span className="telemetry-value">{result.imagesMissingAlt}</span>
-                    <span className="telemetry-unit">missing alt</span>
-                  </div>
-                  <div className="telemetry-card-footer">
-                    <span>{getAltEvaluation(result.imagesMissingAlt).desc}</span>
-                  </div>
-                </div>
 
-                {/* Page Title */}
-                <div className={`telemetry-card span-column ${getTitleEvaluation(result.pageTitle).isFailing ? 'failing' : 'passing'}`}>
-                  <div className="telemetry-card-header">
-                    <span className="telemetry-label">Page Title Readout</span>
-                    <Type size={18} className="telemetry-icon-box" />
-                  </div>
-                  <div className={`text-readout-box ${!result.pageTitle ? 'empty' : ''}`}>
-                    {result.pageTitle || 'NULL / MISSING'}
-                  </div>
-                  <div className="telemetry-card-footer">
-                    <span>{getTitleEvaluation(result.pageTitle).desc}</span>
-                  </div>
-                </div>
-
-                {/* Meta Description */}
-                <div className={`telemetry-card span-column ${getDescriptionEvaluation(result.metaDescription).isFailing ? 'failing' : 'passing'}`}>
-                  <div className="telemetry-card-header">
-                    <span className="telemetry-label">Meta Description Readout</span>
-                    <AlignLeft size={18} className="telemetry-icon-box" />
-                  </div>
-                  <div className={`text-readout-box ${!result.metaDescription ? 'empty' : ''}`} style={{ fontSize: '0.85rem' }}>
-                    {result.metaDescription || 'NULL / MISSING'}
-                  </div>
-                  <div className="telemetry-card-footer">
-                    <span>{getDescriptionEvaluation(result.metaDescription).desc}</span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                    {result.seoChecklist.map((item, idx) => (
+                      <div key={idx} style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start', borderBottom: '1px solid rgba(255,255,255,0.02)', paddingBottom: '0.5rem' }}>
+                        <div style={{ fontFamily: 'var(--font-display)', width: '20px', textAlign: 'center' }}>
+                          {getChecklistIcon(item.status)}
+                        </div>
+                        <div style={{ flex: 1 }}>
+                          <div style={{ fontFamily: 'var(--font-display)', fontSize: '0.85rem', color: 'var(--text-primary)', textTransform: 'uppercase' }}>
+                            {item.label}
+                          </div>
+                          <div style={{ fontSize: '0.775rem', color: 'var(--text-secondary)', marginTop: '0.1rem' }}>
+                            {item.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
 
@@ -359,6 +440,39 @@ export default function App() {
             </div>
           </section>
         )}
+
+        {/* Audit History panel */}
+        {history.length > 0 && !loading && (
+          <section className="console-panel" style={{ marginTop: '2rem' }}>
+            <div className="console-bay-header">
+              <span style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                <History size={14} /> [ RECENT_DIAGNOSTICS_LOG ]
+              </span>
+              <button onClick={clearHistory} style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.25rem', color: 'var(--warning-rose)', fontFamily: 'var(--font-display)', fontSize: '0.7rem' }}>
+                <Trash2 size={12} /> CLEAR_ALL
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {history.map((item, idx) => (
+                <div key={idx} onClick={() => { setResult(item); setUrl(item.url); }} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.75rem 1rem', background: 'rgba(255,255,255,0.01)', border: '1px solid var(--grid-border)', borderRadius: '2px', cursor: 'pointer', transition: 'background-color 0.2s' }} className="history-row-hover">
+                  <span style={{ fontFamily: 'var(--font-display)', fontSize: '0.85rem', color: 'var(--health-cyan)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70%' }}>
+                    {item.url}
+                  </span>
+                  <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', fontFamily: 'var(--font-display)', fontSize: '0.8rem' }}>
+                    <span style={{ color: item.seoScore >= 80 ? 'var(--health-cyan)' : item.seoScore >= 50 ? 'var(--text-primary)' : 'var(--warning-rose)' }}>
+                      SCORE: {item.seoScore}
+                    </span>
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      {item.responseTimeMs}ms
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
       </main>
 
       <footer className="telemetry-footer">

@@ -1,8 +1,16 @@
+import dotenv from 'dotenv';
+// Load environment variables early
+dotenv.config();
+
 import express from 'express';
 import cors from 'cors';
 import axios from 'axios';
-import * as cheerio from 'cheerio';
 import path from 'path';
+
+import { generateAISummary } from './ai';
+import { auditCache } from './cache';
+import { rateLimiter } from './rateLimit';
+import { analyzeSEOAndPerformance } from './seo';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -11,34 +19,50 @@ const PORT = process.env.PORT || 3001;
 app.use(cors());
 app.use(express.json());
 
-// API Endpoint: /api/audit
-app.post('/api/audit', async (req, res, next) => {
-  const { url } = req.body;
-
-  // 1. Validate the URL
+// Helper function to validate URLs
+function validateTargetUrl(url: string | undefined): { error?: string; parsedUrl?: URL } {
   if (!url || typeof url !== 'string') {
-    return res.status(400).json({ error: 'URL query parameter is missing or invalid.' });
+    return { error: 'URL parameter is missing or invalid.' };
   }
 
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
   } catch (err) {
-    return res.status(400).json({ error: 'Invalid URL format. Please provide a well-formed absolute URL.' });
+    return { error: 'Invalid URL format. Please provide a well-formed absolute URL.' };
   }
 
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    return res.status(400).json({ error: 'Invalid protocol. URL must start with http:// or https://.' });
+    return { error: 'Invalid protocol. URL must start with http:// or https://.' };
+  }
+
+  return { parsedUrl };
+}
+
+// 1. Existing Spec Endpoint (POST /api/audit) updated with new metrics & AI summary
+app.post('/api/audit', rateLimiter.limit, async (req, res, next) => {
+  const { url } = req.body;
+  const validation = validateTargetUrl(url);
+  if (validation.error) {
+    return res.status(400).json({ error: validation.error });
+  }
+  const targetUrl = url.trim();
+
+  // Check Cache
+  const cachedData = auditCache.get(targetUrl);
+  if (cachedData) {
+    console.log(`[Cache Hit] Serving audit for: ${targetUrl}`);
+    return res.json(cachedData);
   }
 
   const startTime = Date.now();
 
   try {
-    // 2. Fetch the page with a hard timeout of 8 seconds and max redirects capped at 5
-    const response = await axios.get(url, {
+    // Fetch target URL
+    const response = await axios.get(targetUrl, {
       timeout: 8000,
       maxRedirects: 5,
-      validateStatus: () => true, // Allows handling error pages (404, 500, etc.) as long as they return HTML
+      validateStatus: () => true, // Audit pages with 404, 500 etc. as long as HTML
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 PagePulse/1.0',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -48,7 +72,7 @@ app.post('/api/audit', async (req, res, next) => {
 
     const responseTimeMs = Date.now() - startTime;
 
-    // 3. Confirm response is HTML via Content-Type
+    // Check Content-Type header
     const contentTypeRaw = response.headers['content-type'];
     const contentType = typeof contentTypeRaw === 'string' ? contentTypeRaw : String(contentTypeRaw || '');
     if (!contentType.toLowerCase().includes('text/html') && !contentType.toLowerCase().includes('application/xhtml+xml')) {
@@ -57,98 +81,216 @@ app.post('/api/audit', async (req, res, next) => {
       });
     }
 
-    // 4. Parse the HTML and extract audit properties
     const htmlData = response.data;
     if (typeof htmlData !== 'string') {
-      return res.status(422).json({
-        error: 'Failed to read HTML body from response.',
-      });
+      return res.status(422).json({ error: 'Failed to read HTML body from response.' });
     }
 
-    const $ = cheerio.load(htmlData);
+    // Run Parser Engine
+    const metrics = analyzeSEOAndPerformance(htmlData, responseTimeMs, targetUrl);
 
-    // httpStatus
-    const httpStatus = response.status;
+    // Call AI Summary Generator (failsafe fallback)
+    let aiSummary: string | null = null;
+    try {
+      aiSummary = await generateAISummary(
+        targetUrl,
+        metrics.pageTitle,
+        metrics.metaDescription,
+        metrics.headingsList,
+        metrics.wordCount,
+        metrics.imagesMissingAlt,
+        responseTimeMs
+      );
+    } catch (aiErr: any) {
+      console.warn('AI Summary Generation skipped:', aiErr.message || aiErr);
+    }
 
-    // pageTitle
-    const pageTitle = $('title').text().trim() || null;
-
-    // metaDescription (case-insensitive check for name="description")
-    let metaDescription: string | null = null;
-    $('meta').each((_, el) => {
-      const name = $(el).attr('name') || '';
-      if (name.toLowerCase() === 'description') {
-        metaDescription = $(el).attr('content')?.trim() || null;
-      }
-    });
-
-    // h1Count
-    const h1Count = $('h1').length;
-
-    // imagesMissingAlt
-    let imagesMissingAlt = 0;
-    $('img').each((_, el) => {
-      const alt = $(el).attr('alt');
-      if (alt === undefined || alt.trim() === '') {
-        imagesMissingAlt++;
-      }
-    });
-
-    // wordCount (approximate - strip script/style/noscript/iframe and count words)
-    const bodyClone = $('html').clone();
-    bodyClone.find('script, style, noscript, iframe, svg, head').remove();
-    const text = bodyClone.text();
-    const words = text.trim().split(/\s+/).filter(w => w.length > 0);
-    const wordCount = words.length;
-
-    // 5. Return JSON report
-    return res.json({
-      url,
-      httpStatus,
+    const finalReport = {
+      url: targetUrl,
+      httpStatus: response.status,
       responseTimeMs,
-      pageTitle,
-      metaDescription,
-      h1Count,
-      imagesMissingAlt,
-      wordCount,
+      pageTitle: metrics.pageTitle,
+      metaDescription: metrics.metaDescription,
+      h1Count: metrics.h1Count,
+      imagesMissingAlt: metrics.imagesMissingAlt,
+      wordCount: metrics.wordCount,
+      // Upgraded properties
+      seoScore: metrics.seoScore,
+      seoChecklist: metrics.seoChecklist,
+      htmlSizeKb: metrics.htmlSizeKb,
+      imageCount: metrics.imageCount,
+      linkCount: metrics.linkCount,
+      internalLinkCount: metrics.internalLinkCount,
+      externalLinkCount: metrics.externalLinkCount,
+      aiSummary,
       timestamp: new Date().toISOString(),
-    });
+    };
+
+    // Store in cache
+    auditCache.set(targetUrl, finalReport);
+
+    return res.json(finalReport);
 
   } catch (error: any) {
-    // Determine the error and respond appropriately without crashing
     const elapsed = Date.now() - startTime;
-
-    // Axios timeout error
     if (error.code === 'ECONNABORTED' || error.message?.toLowerCase().includes('timeout') || elapsed >= 8000) {
       return res.status(504).json({ error: 'Gateway Timeout: The target website took too long to respond (timeout limit: 8s).' });
     }
-
-    // DNS errors / host lookup failed
     if (error.code === 'ENOTFOUND' || error.code === 'EAI_AGAIN') {
       return res.status(502).json({ error: 'Bad Gateway: The hostname could not be resolved (DNS lookup failed).' });
     }
-
-    // Connection refused
     if (error.code === 'ECONNREFUSED') {
       return res.status(502).json({ error: 'Bad Gateway: Connection refused by target server.' });
     }
-
-    // Redirect limit exceeded
     if (error.message?.toLowerCase().includes('redirect') || error.code === 'ERR_TOO_MANY_REDIRECTS') {
       return res.status(502).json({ error: 'Bad Gateway: Too many redirects (maximum of 5 hops exceeded).' });
     }
-
-    // Any other axios or network errors
     if (error.response) {
-      // Axios error with response (though we set validateStatus to true, some cases like network resets might happen)
       return res.status(502).json({ error: `Bad Gateway: Server responded with error status ${error.response.status}.` });
-    } else if (error.request) {
-      // Axios error with request but no response
-      return res.status(502).json({ error: 'Bad Gateway: Failed to establish a connection with the target server.' });
+    }
+    return next(error);
+  }
+});
+
+// 2. Stream Real-time Diagnostic Progress (GET /api/audit/stream) via Server-Sent Events
+app.get('/api/audit/stream', rateLimiter.limit, async (req, res, next) => {
+  const { url } = req.query;
+
+  // Set SSE Headers
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendEvent = (status: string, message: string, data?: any) => {
+    res.write(`data: ${JSON.stringify({ status, message, data })}\n\n`);
+  };
+
+  const validation = validateTargetUrl(url as string);
+  if (validation.error) {
+    sendEvent('error', validation.error);
+    return res.end();
+  }
+
+  const targetUrl = (url as string).trim();
+
+  // Check cache hit
+  const cachedData = auditCache.get(targetUrl);
+  if (cachedData) {
+    console.log(`[Cache Hit Stream] serving: ${targetUrl}`);
+    sendEvent('fetching', 'System cache found. Fetching bypassed.');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    sendEvent('parsing', 'Reading structural data from cache...');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    sendEvent('ai', 'Extracting cached AI diagnostics summary...');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    sendEvent('complete', 'Diagnostic reports successfully resolved.', cachedData);
+    return res.end();
+  }
+
+  const startTime = Date.now();
+
+  try {
+    // Phase 1: Fetching
+    sendEvent('fetching', 'Connecting to target server and checking headers...');
+
+    const response = await axios.get(targetUrl, {
+      timeout: 8000,
+      maxRedirects: 5,
+      validateStatus: () => true,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 PagePulse/1.0',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.5',
+      },
+    });
+
+    const responseTimeMs = Date.now() - startTime;
+
+    // Check MIME Type
+    const contentTypeRaw = response.headers['content-type'];
+    const contentType = typeof contentTypeRaw === 'string' ? contentTypeRaw : String(contentTypeRaw || '');
+    if (!contentType.toLowerCase().includes('text/html') && !contentType.toLowerCase().includes('application/xhtml+xml')) {
+      sendEvent('error', `The URL did not return an HTML page. Response content-type was: "${contentType || 'unknown'}".`);
+      return res.end();
     }
 
-    // Pass unexpected internal code exceptions to the Express global handler
-    return next(error);
+    const htmlData = response.data;
+    if (typeof htmlData !== 'string') {
+      sendEvent('error', 'Failed to read HTML body from response.');
+      return res.end();
+    }
+
+    // Phase 2: Parsing
+    sendEvent('parsing', 'HTML document loaded. Parsing structure, ALT attributes, and word count...');
+    const metrics = analyzeSEOAndPerformance(htmlData, responseTimeMs, targetUrl);
+
+    // Phase 3: AI Summary
+    sendEvent('ai', 'Generating AI summary from SEO markers...');
+    let aiSummary: string | null = null;
+    try {
+      aiSummary = await generateAISummary(
+        targetUrl,
+        metrics.pageTitle,
+        metrics.metaDescription,
+        metrics.headingsList,
+        metrics.wordCount,
+        metrics.imagesMissingAlt,
+        responseTimeMs
+      );
+    } catch (aiErr: any) {
+      console.warn('AI Summary Generation skipped:', aiErr.message || aiErr);
+    }
+
+    // Phase 4: Complete
+    const finalReport = {
+      url: targetUrl,
+      httpStatus: response.status,
+      responseTimeMs,
+      pageTitle: metrics.pageTitle,
+      metaDescription: metrics.metaDescription,
+      h1Count: metrics.h1Count,
+      imagesMissingAlt: metrics.imagesMissingAlt,
+      wordCount: metrics.wordCount,
+      // Upgraded properties
+      seoScore: metrics.seoScore,
+      seoChecklist: metrics.seoChecklist,
+      htmlSizeKb: metrics.htmlSizeKb,
+      imageCount: metrics.imageCount,
+      linkCount: metrics.linkCount,
+      internalLinkCount: metrics.internalLinkCount,
+      externalLinkCount: metrics.externalLinkCount,
+      aiSummary,
+      timestamp: new Date().toISOString(),
+    };
+
+    // Save cache
+    auditCache.set(targetUrl, finalReport);
+
+    sendEvent('complete', 'Report analysis finalized successfully.', finalReport);
+    return res.end();
+
+  } catch (error: any) {
+    const elapsed = Date.now() - startTime;
+    let errMsg = 'An unexpected error occurred during the diagnostic check.';
+
+    if (error.code === 'ECONNABORTED' || error.message?.toLowerCase().includes('timeout') || elapsed >= 8000) {
+      errMsg = 'Gateway Timeout: The target website took too long to respond (timeout limit: 8s).';
+      res.write(`data: ${JSON.stringify({ status: 'error', message: errMsg, code: 504 })}\n\n`);
+    } else if (error.code === 'ENOTFOUND' || error.code === 'EAI_AGAIN') {
+      errMsg = 'Bad Gateway: The hostname could not be resolved (DNS lookup failed).';
+      res.write(`data: ${JSON.stringify({ status: 'error', message: errMsg, code: 502 })}\n\n`);
+    } else if (error.code === 'ECONNREFUSED') {
+      errMsg = 'Bad Gateway: Connection refused by target server.';
+      res.write(`data: ${JSON.stringify({ status: 'error', message: errMsg, code: 502 })}\n\n`);
+    } else if (error.message?.toLowerCase().includes('redirect') || error.code === 'ERR_TOO_MANY_REDIRECTS') {
+      errMsg = 'Bad Gateway: Too many redirects (maximum of 5 hops exceeded).';
+      res.write(`data: ${JSON.stringify({ status: 'error', message: errMsg, code: 502 })}\n\n`);
+    } else {
+      errMsg = `Bad Gateway: Request failed with error code "${error.code || error.message}".`;
+      res.write(`data: ${JSON.stringify({ status: 'error', message: errMsg, code: 502 })}\n\n`);
+    }
+    return res.end();
   }
 });
 
@@ -161,13 +303,17 @@ if (process.env.NODE_ENV === 'production') {
   });
 }
 
-// Express global error-handling middleware (safe, non-leaking)
+// Global Express Error Handler
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error('Unhandled internal server error:', err);
   res.status(500).json({ error: 'An unexpected internal server error occurred.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`Page Pulse backend running on port ${PORT}`);
-  console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
-});
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(PORT, () => {
+    console.log(`Page Pulse backend running on port ${PORT}`);
+    console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
+  });
+}
+
+export default app;
