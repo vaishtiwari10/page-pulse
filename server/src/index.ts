@@ -13,6 +13,29 @@ import { auditCache } from './cache';
 import { rateLimiter } from './rateLimit';
 import { analyzeSEOAndPerformance } from './seo';
 
+/**
+ * Consistent response structure returned by the PagePulse audit API.
+ */
+export interface AuditReport {
+  url: string;                    // The target URL audited
+  httpStatus: number;             // HTTP status code returned by target server (e.g. 200, 404, 500)
+  responseTimeMs: number;         // Total connection and download time in milliseconds
+  pageTitle: string | null;       // Page title content
+  metaDescription: string | null; // Meta description content
+  h1Count: number;                // Number of H1 header tags detected
+  imagesMissingAlt: number;       // Number of image tags missing descriptive alt text
+  wordCount: number;              // Body text content word count
+  seoScore: number;               // Calculated compliance score out of 100
+  seoChecklist: any[];            // Checklist breakdown for title, meta, H1, images, volume, favicon
+  htmlSizeKb: number;             // Page HTML size footprint in Kilobytes
+  imageCount: number;             // Count of <img> elements detected
+  linkCount: number;              // Count of navigation links (internal + external)
+  internalLinkCount: number;      // Count of internal links
+  externalLinkCount: number;      // Count of outbound links
+  aiSummary: string | null;       // LLM-generated plain-English page health summary
+  timestamp: string;              // ISO-8601 generation date timestamp
+}
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -106,7 +129,7 @@ app.post('/api/audit', rateLimiter.limit, async (req, res, next) => {
       console.warn('AI Summary Generation skipped:', aiErr.message || aiErr);
     }
 
-    const finalReport = {
+    const finalReport: AuditReport = {
       url: targetUrl,
       httpStatus: response.status,
       responseTimeMs,
@@ -243,7 +266,7 @@ app.get('/api/audit/stream', rateLimiter.limit, async (req, res, next) => {
     }
 
     // Phase 4: Complete
-    const finalReport = {
+    const finalReport: AuditReport = {
       url: targetUrl,
       httpStatus: response.status,
       responseTimeMs,

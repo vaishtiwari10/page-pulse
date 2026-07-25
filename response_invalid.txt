@@ -1,0 +1,1 @@
+{"error":"Invalid URL format. Please provide a well-formed absolute URL."}
