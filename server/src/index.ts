@@ -1,11 +1,12 @@
+import path from 'path';
 import dotenv from 'dotenv';
-// Load environment variables early
+// Load environment variables early (resolving root .env relative to script directory)
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config();
 
 import express from 'express';
 import cors from 'cors';
 import axios from 'axios';
-import path from 'path';
 
 import { generateAISummary } from './ai';
 import { auditCache } from './cache';

@@ -64,32 +64,39 @@ Write a concise 2-to-3 sentence plain-English summary of what this website appea
       throw new Error('GROQ_API_KEY is not configured in the environment.');
     }
 
-    const response = await axios.post(
-      'https://api.groq.com/openai/v1/chat/completions',
-      {
-        model: 'llama3-8b-8192',
-        messages: [
-          {
-            role: 'user',
-            content: prompt
-          }
-        ],
-        temperature: 0.2,
-        max_tokens: 150
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`
+    try {
+      const response = await axios.post(
+        'https://api.groq.com/openai/v1/chat/completions',
+        {
+          model: 'llama-3.1-8b-instant',
+          messages: [
+            {
+              role: 'user',
+              content: prompt
+            }
+          ],
+          temperature: 0.2,
+          max_tokens: 150
         },
-        timeout: 5000
-      }
-    );
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+          },
+          timeout: 5000
+        }
+      );
 
-    const summary = response.data?.choices?.[0]?.message?.content;
-    if (!summary) {
-      throw new Error('Invalid or empty response structure from Groq API.');
+      const summary = response.data?.choices?.[0]?.message?.content;
+      if (!summary) {
+        throw new Error('Invalid or empty response structure from Groq API.');
+      }
+      return summary.trim();
+    } catch (err: any) {
+      if (err.response) {
+        console.error('Groq API Error Response:', JSON.stringify(err.response.data));
+      }
+      throw err;
     }
-    return summary.trim();
   }
 }
