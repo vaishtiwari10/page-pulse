@@ -161,10 +161,22 @@ The audit engine grades pages out of 100 points, subtracting penalties for compl
    - React Dev Server: [http://localhost:5173](http://localhost:5173) (Proxies API to 3001)
    - Express backend: [http://localhost:3001](http://localhost:3001)
 
-4. **Run Unit Tests & Code Coverage:**
-   ```bash
-   npm run test --prefix server
-   ```
+## 🧪 Automated Tests & Code Coverage
+
+The backend includes a comprehensive unit test suite to verify the parsing engine, score calculations, content validation rules, and error handling paths.
+
+*   **Test File Location:** [`server/test/audit.test.ts`](server/test/audit.test.ts)
+*   **Execution Command:**
+    ```bash
+    npm run test --prefix server
+    ```
+*   **Coverage & Test Cases:**
+    *   **Happy Path:** Complete HTML audit with full metrics and a calculated SEO score of 96.
+    *   **Non-HTML content type:** Rejects JSON & PDF files with a 422 error.
+    *   **Invalid URL format:** Rejects ftp and malformed strings before any network call.
+    *   **Non-2xx Status codes:** Custom 404 HTML and 403 text pages resolve successfully (regression fix).
+    *   **Real timeouts:** Network delay requests correctly fail with 504 Gateway Timeout.
+    *   **Scoring Math:** Exact high-scoring (96) and low-scoring (10) page assertions.
 
 ---
 
