@@ -73,19 +73,19 @@ app.post('/api/audit', rateLimiter.limit, async (req, res, next) => {
 
     const responseTimeMs = Date.now() - startTime;
 
-    // Check Content-Type header
+    // Check Content-Type header (bypass validation for error pages like 404/500 to capture their response details)
     const contentTypeRaw = response.headers['content-type'];
     const contentType = typeof contentTypeRaw === 'string' ? contentTypeRaw : String(contentTypeRaw || '');
-    if (!contentType.toLowerCase().includes('text/html') && !contentType.toLowerCase().includes('application/xhtml+xml')) {
+    const isHtml = contentType.toLowerCase().includes('text/html') || contentType.toLowerCase().includes('application/xhtml+xml');
+    const isErrorStatus = response.status >= 300;
+
+    if (!isHtml && !isErrorStatus) {
       return res.status(422).json({
         error: `The URL did not return an HTML page. Response content-type was: "${contentType || 'unknown'}".`,
       });
     }
 
-    const htmlData = response.data;
-    if (typeof htmlData !== 'string') {
-      return res.status(422).json({ error: 'Failed to read HTML body from response.' });
-    }
+    const htmlData = typeof response.data === 'string' ? response.data : (typeof response.data === 'object' ? JSON.stringify(response.data) : String(response.data || ''));
 
     // Run Parser Engine
     const metrics = analyzeSEOAndPerformance(htmlData, responseTimeMs, targetUrl);
@@ -147,7 +147,7 @@ app.post('/api/audit', rateLimiter.limit, async (req, res, next) => {
       return res.status(502).json({ error: 'Bad Gateway: Too many redirects (maximum of 5 hops exceeded).' });
     }
     if (error.response) {
-      return res.status(502).json({ error: `Bad Gateway: Server responded with error status ${error.response.status}.` });
+      return res.status(502).json({ error: `Bad Gateway: Target request failed (${error.message || error.code || 'unknown'}).` });
     }
     return next(error);
   }
@@ -208,19 +208,18 @@ app.get('/api/audit/stream', rateLimiter.limit, async (req, res, next) => {
 
     const responseTimeMs = Date.now() - startTime;
 
-    // Check MIME Type
+    // Check MIME Type (bypass validation for error pages like 404/500 to capture their response details)
     const contentTypeRaw = response.headers['content-type'];
     const contentType = typeof contentTypeRaw === 'string' ? contentTypeRaw : String(contentTypeRaw || '');
-    if (!contentType.toLowerCase().includes('text/html') && !contentType.toLowerCase().includes('application/xhtml+xml')) {
+    const isHtml = contentType.toLowerCase().includes('text/html') || contentType.toLowerCase().includes('application/xhtml+xml');
+    const isErrorStatus = response.status >= 300;
+
+    if (!isHtml && !isErrorStatus) {
       sendEvent('error', `The URL did not return an HTML page. Response content-type was: "${contentType || 'unknown'}".`);
       return res.end();
     }
 
-    const htmlData = response.data;
-    if (typeof htmlData !== 'string') {
-      sendEvent('error', 'Failed to read HTML body from response.');
-      return res.end();
-    }
+    const htmlData = typeof response.data === 'string' ? response.data : (typeof response.data === 'object' ? JSON.stringify(response.data) : String(response.data || ''));
 
     // Phase 2: Parsing
     sendEvent('parsing', 'HTML document loaded. Parsing structure, ALT attributes, and word count...');

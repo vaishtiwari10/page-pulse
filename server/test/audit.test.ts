@@ -187,4 +187,27 @@ describe('PagePulse AI - Backend Audit API Tests', () => {
     const h1Check = response.data.seoChecklist.find((c: any) => c.label === 'H1 Header Structure');
     expect(h1Check.status).to.equal('fail');
   });
+
+  // Test 9: Non-2xx status with plain text body treated as success
+  it('should successfully parse a non-2xx status code with a plain text body (e.g. 403 Forbidden)', async () => {
+    axiosGetStub.resolves({
+      status: 403,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      data: '403 Forbidden'
+    });
+
+    axiosPostStub.withArgs(sinon.match(/api\.groq\.com/)).resolves({
+      data: {
+        choices: [{ message: { content: 'Request returned 403 status.' } }]
+      }
+    });
+
+    const response = await axios.post(`http://localhost:${port}/api/audit`, {
+      url: 'https://httpstat.us/403'
+    }, { validateStatus: () => true });
+
+    expect(response.status).to.equal(200);
+    expect(response.data.httpStatus).to.equal(403);
+    expect(response.data.wordCount).to.equal(2);
+  });
 });
